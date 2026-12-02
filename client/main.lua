@@ -1,452 +1,291 @@
-local QBCore = exports['qb-core']:GetCoreObject()
+-- The tow job: taking and returning a flatbed, NPC tows and the payslip, plus /tow for roleplay towing.
+-- The server picks and spawns each car to tow, times the winch and checks the delivery; this side draws the
+-- blips and markers and does the attaching (entity attachment is physics, which runs on the client).
+
 local PlayerJob = {}
-local JobsDone = 0
-local NpcOn = false
-local CurrentLocation = {}
-local CurrentBlip = nil
-local LastVehicle = 0
-local VehicleSpawned = false
-local selectedVeh = nil
-local showMarker = false
-local CurrentBlip2 = nil
-local CurrentTow = nil
-local drawDropOff = false
+local onDuty = false
 
--- Functions
+local function isTower() return PlayerJob and PlayerJob.name == Config.Job end
 
-local function getRandomVehicleLocation()
-    local randomVehicle = math.random(1, #Config.Locations["towspots"])
-    while (randomVehicle == LastVehicle) do
-        Wait(10)
-        randomVehicle = math.random(1, #Config.Locations["towspots"])
-    end
-    return randomVehicle
+local function refreshJob()
+    local data = Core.Functions.GetPlayerData() or {}
+    PlayerJob = data.job or {}
+    onDuty = PlayerJob.onduty == true
 end
 
-local function drawDropOffMarker()
-    CreateThread(function()
-        while drawDropOff do
-            DrawMarker(2, Config.Locations["dropoff"].coords.x, Config.Locations["dropoff"].coords.y, Config.Locations["dropoff"].coords.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.2, 0.15, 200, 0, 0, 222, false, false, false, true, false, false, false)
-            Wait(0)
-        end
-    end)
-end
+RegisterNetEvent('Vanta:Client:OnPlayerLoaded', function() SetTimeout(1000, refreshJob) end)
+RegisterNetEvent('Vanta:Client:OnJobUpdate', function(job) PlayerJob = job or {} onDuty = PlayerJob.onduty == true end)
+RegisterNetEvent('Vanta:Client:SetDuty', function(duty) onDuty = duty == true end)
+RegisterNetEvent('Vanta:Client:OnPlayerUpdated', function(key, val)
+    if key == 'job' then PlayerJob = val or {} onDuty = PlayerJob.onduty == true
+    elseif key == 'all' and val then PlayerJob = val.job or {} onDuty = PlayerJob.onduty == true end
+end)
+AddEventHandler('onClientResourceStart', function(resource)
+    if resource == GetCurrentResourceName() and LocalPlayer.state.isLoggedIn then refreshJob() end
+end)
 
-local function getVehicleInDirection(coordFrom, coordTo)
-	local rayHandle = CastRayPointToPoint(coordFrom.x, coordFrom.y, coordFrom.z, coordTo.x, coordTo.y, coordTo.z, 10, PlayerPedId(), 0)
-	local _, _, _, _, vehicle = GetRaycastResult(rayHandle)
-	return vehicle
-end
-
-local function isTowVehicle(vehicle)
-    for k in pairs(Config.Vehicles) do
-        if GetEntityModel(vehicle) == joaat(k) then
-            return true
-        end
+local function isTowTruck(veh)
+    if not veh or veh == 0 then return false end
+    local model = GetEntityModel(veh)
+    for _, v in ipairs(Config.Vehicles) do
+        if model == joaat(v.model) then return true end
     end
     return false
 end
 
--- Old Menu Code (being removed)
+local function vec(c) return vector3(c.x, c.y, c.z) end
 
-local function MenuGarage()
-    local towMenu = {
-        {
-            header = Lang:t("menu.header"),
-            isMenuHeader = true
-        }
-    }
-    for k in pairs(Config.Vehicles) do
-        towMenu[#towMenu+1] = {
-            header = Config.Vehicles[k],
-            params = {
-                event = "qb-tow:client:TakeOutVehicle",
-                args = {
-                    vehicle = k
-                }
-            }
-        }
-    end
+-- ── NPC work ───────────────────────────────────────────────────────────────
 
-    towMenu[#towMenu+1] = {
-        header = Lang:t("menu.close_menu"),
-        txt = "",
-        params = {
-            event = "qb-menu:client:closeMenu"
-        }
+local run = nil      -- { spot, blip, target }
+local towing = nil   -- the vehicle on our bed
 
-    }
-    exports['qb-menu']:openMenu(towMenu)
+local function clearRun()
+    if not run then return end
+    Util.RemoveBlip(run.blip)
+    run = nil
 end
 
-local function CloseMenuFull()
-    exports['qb-menu']:closeMenu()
-end
-
-local function CreateZone(type, number)
-    local coords
-    local heading
-    local boxName
-    local event
-    local label
-    local size
-
-    if type == "main" then
-        event = "qb-tow:client:PaySlip"
-        label = Lang:t("label.payslip")
-        coords = vector3(Config.Locations[type].coords.x, Config.Locations[type].coords.y, Config.Locations[type].coords.z)
-        heading = Config.Locations[type].coords.h
-        boxName = Config.Locations[type].label
-        size = 3
-    elseif type == "vehicle" then
-        event = "qb-tow:client:Vehicle"
-        label = Lang:t("label.vehicle")
-        coords = vector3(Config.Locations[type].coords.x, Config.Locations[type].coords.y, Config.Locations[type].coords.z)
-        heading = Config.Locations[type].coords.h
-        boxName = Config.Locations[type].label
-        size = 5
-    elseif type == "towspots" then
-        event = "qb-tow:client:SpawnNPCVehicle"
-        label = Lang:t("label.npcz")
-        coords = vector3(Config.Locations[type][number].coords.x, Config.Locations[type][number].coords.y, Config.Locations[type][number].coords.z)
-        heading = Config.Locations[type][number].coords.h
-        boxName = Config.Locations[type][number].name
-        size = 50
-    end
-
-    if Config.UseTarget and type == "main" then
-        exports['qb-target']:AddBoxZone(boxName, coords, size, size, {
-            minZ = coords.z - 5.0,
-            maxZ = coords.z + 5.0,
-            name = boxName,
-            heading = heading,
-            debugPoly = false,
-        }, {
-            options = {
-                {
-                    type = "client",
-                    event = event,
-                    label = label,
-                },
-            },
-            distance = 2
-        })
-    else
-        local zone = BoxZone:Create(
-            coords, size, size, {
-                minZ = coords.z - 5.0,
-                maxZ = coords.z + 5.0,
-                name = boxName,
-                debugPoly = false,
-                heading = heading,
-            })
-
-        local zoneCombo = ComboZone:Create({zone}, {name = boxName, debugPoly = false})
-        zoneCombo:onPlayerInOut(function(isPointInside)
-            if isPointInside then
-                if type == "main" then
-                    TriggerEvent('qb-tow:client:PaySlip')
-                elseif type == "vehicle" then
-                    TriggerEvent('qb-tow:client:Vehicle')
-                elseif type == "towspots" then
-                    TriggerEvent('qb-tow:client:SpawnNPCVehicle')
+local function startSpot(index)
+    clearRun()
+    run = { spot = index }
+    run.blip = Util.RouteBlip(Config.TowSpots[index].coords)
+    -- ask the server for the car once we're close enough for it to stream in
+    CreateThread(function()
+        while run and run.spot == index and not run.target do
+            local here = GetEntityCoords(PlayerPedId())
+            if #(here - vec(Config.TowSpots[index].coords)) < Config.SpawnDistance - 20.0 then
+                local netId = Core.Functions.TriggerCallback('vanta-towjob:server:SpawnTarget')
+                if netId and run then
+                    local timeout = GetGameTimer() + 5000
+                    while not NetworkDoesNetworkIdExist(netId) and GetGameTimer() < timeout do Wait(10) end
+                    run.target = NetToVeh(netId)
+                    for _, fuel in ipairs({ 'LegacyFuel', 'cdn-fuel', 'ps-fuel', 'qb-fuel' }) do
+                        if GetResourceState(fuel) == 'started' then pcall(function() exports[fuel]:SetFuel(run.target, 0.0) end) break end
+                    end
                 end
             end
+            Wait(2000)
+        end
+    end)
+end
+
+local function toggleNpc()
+    if not isTower() then return end
+    if towing and run then return Util.Notify(Lang:t('error.finish_work'), 'error') end
+    local result = Core.Functions.TriggerCallback('vanta-towjob:server:ToggleNpc')
+    if result == nil then return end
+    if result == false then
+        clearRun()
+        return Util.Notify(Lang:t('mission.npc_off'), 'primary')
+    end
+    startSpot(result)
+    Util.Notify(Lang:t('mission.get_new_vehicle'), 'primary')
+end
+
+RegisterNetEvent('jobs:client:ToggleNpc', toggleNpc)
+
+-- ── Winching ───────────────────────────────────────────────────────────────
+
+local function vehicleInFront()
+    local ped = PlayerPedId()
+    local from = GetEntityCoords(ped)
+    local to = GetOffsetFromEntityInWorldCoords(ped, 0.0, 5.0, 0.0)
+    local ray = StartShapeTestCapsule(from.x, from.y, from.z, to.x, to.y, to.z, 0.5, 10, ped, 0)
+    local _, _, _, _, entity = GetShapeTestResult(ray)
+    return entity or 0
+end
+
+local function takeControl(entity)
+    local timeout = GetGameTimer() + 2000
+    NetworkRequestControlOfEntity(entity)
+    while not NetworkHasControlOfEntity(entity) and GetGameTimer() < timeout do
+        Wait(10)
+        NetworkRequestControlOfEntity(entity)
+    end
+end
+
+local function progress(name, label, duration, onDone)
+    Util.Progress({
+        name = name, label = label, duration = duration, disableMovement = true, disableCarMovement = true,
+        anim = { dict = 'mini@repair', clip = 'fixing_a_ped', flags = 16 },
+    }, onDone, function() Util.Notify(Lang:t('error.failed'), 'error') end)
+end
+
+local function attach(target, truck)
+    takeControl(target)
+    AttachEntityToEntity(target, truck, GetEntityBoneIndexByName(truck, 'bodyshell'), 0.0, -2.35, 1.15, 0, 0, 0, true, true, false, true, 0, true)
+    FreezeEntityPosition(target, true)
+    towing = target
+end
+
+local function hoist(truck, target)
+    if run and run.target and target ~= run.target then return Util.Notify(Lang:t('error.vehicle_not_correct'), 'error') end
+    if run and run.target == target then
+        -- the assigned car: the server times it and checks it
+        local duration = Core.Functions.TriggerCallback('vanta-towjob:server:StartHoist', VehToNet(target))
+        if not duration then return end
+        progress('towing_vehicle', Lang:t('mission.towing_vehicle'), duration, function()
+            if not Core.Functions.TriggerCallback('vanta-towjob:server:FinishHoist') then return Util.Notify(Lang:t('error.failed'), 'error') end
+            attach(target, truck)
+            Util.RemoveBlip(run.blip)
+            run.blip = Util.RouteBlip(Config.Locations.dropoff.coords)
+            Util.Notify(Lang:t('mission.goto_depot'), 'primary', 5000)
         end)
-        if type == "vehicle" then
-            local zoneMark = BoxZone:Create(
-                coords, 20, 20, {
-                    minZ = coords.z - 5.0,
-                    maxZ = coords.z + 5.0,
-                    name = boxName,
-                    debugPoly = false,
-                    heading = heading,
-                })
-
-            local zoneComboV = ComboZone:Create({zoneMark}, {name = boxName, debugPoly = false})
-            zoneComboV:onPlayerInOut(function(isPointInside)
-                if isPointInside then
-                    TriggerEvent('qb-tow:client:ShowMarker', true)
-                else
-                    TriggerEvent('qb-tow:client:ShowMarker', false)
-                end
-            end)
-        elseif type == "towspots" then
-            CurrentLocation.zoneCombo = zoneCombo
-        end
+        return
     end
+    -- any other car (roleplay towing): no pay, nothing for the server to check
+    progress('towing_vehicle', Lang:t('mission.towing_vehicle'), Config.HoistTime, function()
+        attach(target, truck)
+        Util.Notify(Lang:t('mission.vehicle_towed'), 'success')
+    end)
 end
 
-local function deliverVehicle(vehicle)
-    DeleteVehicle(vehicle)
-    RemoveBlip(CurrentBlip2)
-    JobsDone = JobsDone + 1
-    VehicleSpawned = false
-    QBCore.Functions.Notify(Lang:t("mission.delivered_vehicle"), "success")
-    QBCore.Functions.Notify(Lang:t("mission.get_new_vehicle"))
-
-    local randomLocation = getRandomVehicleLocation()
-    CurrentLocation.x = Config.Locations["towspots"][randomLocation].coords.x
-    CurrentLocation.y = Config.Locations["towspots"][randomLocation].coords.y
-    CurrentLocation.z = Config.Locations["towspots"][randomLocation].coords.z
-    CurrentLocation.model = Config.Locations["towspots"][randomLocation].model
-    CurrentLocation.id = randomLocation
-    CreateZone("towspots", randomLocation)
-
-    CurrentBlip = AddBlipForCoord(CurrentLocation.x, CurrentLocation.y, CurrentLocation.z)
-    SetBlipColour(CurrentBlip, 3)
-    SetBlipRoute(CurrentBlip, true)
-    SetBlipRouteColour(CurrentBlip, 3)
-end
-
-local function CreateElements()
-    local TowBlip = AddBlipForCoord(Config.Locations["main"].coords.x, Config.Locations["main"].coords.y, Config.Locations["main"].coords.z)
-    SetBlipSprite(TowBlip, 477)
-    SetBlipDisplay(TowBlip, 4)
-    SetBlipScale(TowBlip, 0.6)
-    SetBlipAsShortRange(TowBlip, true)
-    SetBlipColour(TowBlip, 15)
-    BeginTextCommandSetBlipName("STRING")
-    AddTextComponentSubstringPlayerName(Config.Locations["main"].label)
-    EndTextCommandSetBlipName(TowBlip)
-
-    local TowVehBlip = AddBlipForCoord(Config.Locations["vehicle"].coords.x, Config.Locations["vehicle"].coords.y, Config.Locations["vehicle"].coords.z)
-    SetBlipSprite(TowVehBlip, 326)
-    SetBlipDisplay(TowVehBlip, 4)
-    SetBlipScale(TowVehBlip, 0.6)
-    SetBlipAsShortRange(TowVehBlip, true)
-    SetBlipColour(TowVehBlip, 15)
-    BeginTextCommandSetBlipName("STRING")
-    AddTextComponentSubstringPlayerName(Config.Locations["vehicle"].label)
-    EndTextCommandSetBlipName(TowVehBlip)
-
-    CreateZone("main")
-    CreateZone("vehicle")
-end
--- Events
-
-RegisterNetEvent('qb-tow:client:SpawnVehicle', function()
-    local vehicleInfo = selectedVeh
-    local coords = Config.Locations["vehicle"].coords
-    QBCore.Functions.TriggerCallback('QBCore:Server:SpawnVehicle', function(netId)
-        local veh = NetToVeh(netId)
-        SetVehicleNumberPlateText(veh, "TOWR"..tostring(math.random(1000, 9999)))
-        SetEntityHeading(veh, coords.w)
-        exports['LegacyFuel']:SetFuel(veh, 100.0)
-        SetEntityAsMissionEntity(veh, true, true)
-        CloseMenuFull()
-        TaskWarpPedIntoVehicle(PlayerPedId(), veh, -1)
-        TriggerEvent("vehiclekeys:client:SetOwner", QBCore.Functions.GetPlate(veh))
-        SetVehicleEngineOn(veh, true, true)
-        for i = 1, 9, 1 do
-            SetVehicleExtra(veh, i, 0)
-        end
-    end, vehicleInfo, coords, false)
-end)
-
-RegisterNetEvent('QBCore:Client:OnPlayerLoaded', function()
-    PlayerJob = QBCore.Functions.GetPlayerData().job
-
-    if PlayerJob.name == "tow" then
-        CreateElements()
-    end
-end)
-
-RegisterNetEvent('QBCore:Client:OnJobUpdate', function(JobInfo)
-    PlayerJob = JobInfo
-
-    if PlayerJob.name == "tow" then
-        CreateElements()
-    end
-end)
-
-RegisterNetEvent('jobs:client:ToggleNpc', function()
-    if QBCore.Functions.GetPlayerData().job.name == "tow" then
-        if CurrentTow ~= nil then
-            QBCore.Functions.Notify(Lang:t("error.finish_work"), "error")
-            return
-        end
-        NpcOn = not NpcOn
-        if NpcOn then
-            local randomLocation = getRandomVehicleLocation()
-            CurrentLocation.x = Config.Locations["towspots"][randomLocation].coords.x
-            CurrentLocation.y = Config.Locations["towspots"][randomLocation].coords.y
-            CurrentLocation.z = Config.Locations["towspots"][randomLocation].coords.z
-            CurrentLocation.model = Config.Locations["towspots"][randomLocation].model
-            CurrentLocation.id = randomLocation
-            CreateZone("towspots", randomLocation)
-
-            CurrentBlip = AddBlipForCoord(CurrentLocation.x, CurrentLocation.y, CurrentLocation.z)
-            SetBlipColour(CurrentBlip, 3)
-            SetBlipRoute(CurrentBlip, true)
-            SetBlipRouteColour(CurrentBlip, 3)
-        else
-            if DoesBlipExist(CurrentBlip) then
-                RemoveBlip(CurrentBlip)
-                CurrentLocation = {}
-                CurrentBlip = nil
+local function unload(truck)
+    progress('untowing_vehicle', Lang:t('mission.untowing_vehicle'), Config.HoistTime, function()
+        local target = towing
+        towing = nil
+        if not target or not DoesEntityExist(target) then return end
+        takeControl(target)
+        FreezeEntityPosition(target, false)
+        DetachEntity(target, true, true)
+        local behind = GetOffsetFromEntityInWorldCoords(truck, 0.0, -10.0, 0.0)
+        SetEntityCoords(target, behind.x, behind.y, behind.z, false, false, false, false)
+        SetVehicleOnGroundProperly(target)
+        Util.Notify(Lang:t('mission.vehicle_takenoff'), 'success')
+        if run and run.target == target then
+            local result = Core.Functions.TriggerCallback('vanta-towjob:server:Deliver')
+            if not result then return end
+            Util.Notify(Lang:t('mission.delivered_vehicle'), 'success')
+            if result.next then
+                startSpot(result.next)
+                Util.Notify(Lang:t('mission.get_new_vehicle'), 'primary')
+            else
+                clearRun()
             end
-            VehicleSpawned = false
         end
-    end
-end)
+    end)
+end
 
 RegisterNetEvent('qb-tow:client:TowVehicle', function()
-    local vehicle = GetVehiclePedIsIn(PlayerPedId(), true)
-    if isTowVehicle(vehicle) then
-        if CurrentTow == nil then
-            local playerped = PlayerPedId()
-            local coordA = GetEntityCoords(playerped, 1)
-            local coordB = GetOffsetFromEntityInWorldCoords(playerped, 0.0, 5.0, 0.0)
-            local targetVehicle = getVehicleInDirection(coordA, coordB)
-
-            if NpcOn and CurrentLocation then
-                if GetEntityModel(targetVehicle) ~= joaat(CurrentLocation.model) then
-                    QBCore.Functions.Notify(Lang:t("error.vehicle_not_correct"), "error")
-                    return
-                end
-            end
-            if not IsPedInAnyVehicle(PlayerPedId()) then
-                if vehicle ~= targetVehicle then
-                    local towPos = GetEntityCoords(vehicle)
-                    local targetPos = GetEntityCoords(targetVehicle)
-                    if #(towPos - targetPos) < 11.0 then
-                        QBCore.Functions.Progressbar("towing_vehicle", Lang:t("mission.towing_vehicle"), 5000, false, true, {
-                            disableMovement = true,
-                            disableCarMovement = true,
-                            disableMouse = false,
-                            disableCombat = true,
-                        }, {
-                            animDict = "mini@repair",
-                            anim = "fixing_a_ped",
-                            flags = 16,
-                        }, {}, {}, function() -- Done
-                            StopAnimTask(PlayerPedId(), "mini@repair", "fixing_a_ped", 1.0)
-                            AttachEntityToEntity(targetVehicle, vehicle, GetEntityBoneIndexByName(vehicle, 'bodyshell'), 0.0, -1.5 + -0.85, 0.0 + 1.15, 0, 0, 0, 1, 1, 0, 1, 0, 1)
-                            FreezeEntityPosition(targetVehicle, true)
-                            CurrentTow = targetVehicle
-                            if NpcOn then
-                                RemoveBlip(CurrentBlip)
-                                QBCore.Functions.Notify(Lang:t("mission.goto_depot"), "primary", 5000)
-                                CurrentBlip2 = AddBlipForCoord(Config.Locations["dropoff"].coords.x, Config.Locations["dropoff"].coords.y, Config.Locations["dropoff"].coords.z)
-                                SetBlipColour(CurrentBlip2, 3)
-                                SetBlipRoute(CurrentBlip2, true)
-                                SetBlipRouteColour(CurrentBlip2, 3)
-                                drawDropOff = true
-                                drawDropOffMarker()
-                                local vehNetID = NetworkGetNetworkIdFromEntity(targetVehicle)
-                                TriggerServerEvent('qb-tow:server:nano', vehNetID)
-                                --remove zone
-                                CurrentLocation.zoneCombo:destroy()
-                            end
-                            QBCore.Functions.Notify(Lang:t("mission.vehicle_towed"), "success")
-                        end, function() -- Cancel
-                            StopAnimTask(PlayerPedId(), "mini@repair", "fixing_a_ped", 1.0)
-                            QBCore.Functions.Notify(Lang:t("error.failed"), "error")
-                        end)
-                    end
-                end
-            end
-        else
-            QBCore.Functions.Progressbar("untowing_vehicle", Lang:t("mission.untowing_vehicle"), 5000, false, true, {
-                disableMovement = true,
-                disableCarMovement = true,
-                disableMouse = false,
-                disableCombat = true,
-            }, {
-                animDict = "mini@repair",
-                anim = "fixing_a_ped",
-                flags = 16,
-            }, {}, {}, function() -- Done
-                StopAnimTask(PlayerPedId(), "mini@repair", "fixing_a_ped", 1.0)
-                FreezeEntityPosition(CurrentTow, false)
-                Wait(250)
-                AttachEntityToEntity(CurrentTow, vehicle, 20, -0.0, -15.0, 1.0, 0.0, 0.0, 0.0, false, false, false, false, 20, true)
-                DetachEntity(CurrentTow, true, true)
-                if NpcOn then
-                    local targetPos = GetEntityCoords(CurrentTow)
-                    if #(targetPos - vector3(Config.Locations["dropoff"].coords.x, Config.Locations["dropoff"].coords.y, Config.Locations["dropoff"].coords.z)) < 25.0 then
-                        deliverVehicle(CurrentTow)
-                    end
-                end
-                RemoveBlip(CurrentBlip2)
-                CurrentTow = nil
-                drawDropOff = false
-                QBCore.Functions.Notify(Lang:t("mission.vehicle_takenoff"), "success")
-            end, function() -- Cancel
-                StopAnimTask(PlayerPedId(), "mini@repair", "fixing_a_ped", 1.0)
-                QBCore.Functions.Notify(Lang:t("error.failed"), "error")
-            end)
-        end
-    else
-        QBCore.Functions.Notify(Lang:t("error.not_towing_vehicle"), "error")
-    end
-end)
-
-RegisterNetEvent('qb-tow:client:TakeOutVehicle', function(data)
-    local coords = Config.Locations["vehicle"].coords
-    coords = vector3(coords.x, coords.y, coords.z)
     local ped = PlayerPedId()
-    local pos = GetEntityCoords(ped)
-    if #(pos - coords) <= 5 then
-        local vehicleInfo = data.vehicle
-        TriggerServerEvent('qb-tow:server:DoBail', true, vehicleInfo)
-        selectedVeh = vehicleInfo
+    local truck = GetVehiclePedIsIn(ped, true)
+    if not isTowTruck(truck) then return Util.Notify(Lang:t('error.not_towing_vehicle'), 'error') end
+    if IsPedInAnyVehicle(ped, false) then return Util.Notify(Lang:t('error.on_foot'), 'error') end
+    if towing then return unload(truck) end
+    local target = vehicleInFront()
+    if target == 0 or target == truck or GetEntityType(target) ~= 2 then return Util.Notify(Lang:t('error.no_vehicle'), 'error') end
+    if #(GetEntityCoords(truck) - GetEntityCoords(target)) > Config.TowDistance then return Util.Notify(Lang:t('error.too_far_away'), 'error') end
+    hoist(truck, target)
+end)
+
+-- ── Depot ──────────────────────────────────────────────────────────────────
+
+local function openGarage()
+    if not isTower() or not onDuty then return Util.Notify(Lang:t('error.not_on_duty'), 'error') end
+    local items = {}
+    for _, v in ipairs(Config.Vehicles) do items[#items + 1] = { label = v.label, sub = Lang:t('menu.deposit', { value = Config.Deposit }) } end
+    Util.OpenMenu(Lang:t('menu.header'), items, function(index)
+        local netId = Core.Functions.TriggerCallback('vanta-towjob:server:TakeTruck', index)
+        if not netId then return end
+        local veh = Util.SetupVehicle(netId)
+        if veh ~= 0 then for i = 1, 9 do SetVehicleExtra(veh, i, false) end end
+    end)
+end
+
+local function truckSpot()
+    local veh = GetVehiclePedIsIn(PlayerPedId(), false)
+    if isTowTruck(veh) then
+        if towing then return Util.Notify(Lang:t('error.finish_work'), 'error') end
+        TriggerServerEvent('vanta-towjob:server:ReturnTruck')
+        clearRun()
     else
-        QBCore.Functions.Notify(Lang:t("error.too_far_away"), 'error')
+        openGarage()
     end
-end)
+end
 
-RegisterNetEvent('qb-tow:client:Vehicle', function()
-    local vehicle = GetVehiclePedIsIn(PlayerPedId(), false)
-    if not CurrentTow then
-        if vehicle and isTowVehicle(vehicle) then
-            DeleteVehicle(GetVehiclePedIsIn(PlayerPedId()))
-            TriggerServerEvent('qb-tow:server:DoBail', false)
-        else
-            MenuGarage()
-        end
-    else
-        QBCore.Functions.Notify(Lang:t("error.finish_work"), "error")
-    end
-end)
+local function payslip() TriggerServerEvent('vanta-towjob:server:Payslip') end
 
-RegisterNetEvent('qb-tow:client:PaySlip', function()
-    if JobsDone > 0 then
-        RemoveBlip(CurrentBlip)
-        TriggerServerEvent("qb-tow:server:11101110", JobsDone)
-        JobsDone = 0
-        NpcOn = false
-    else
-        QBCore.Functions.Notify(Lang:t("error.no_work_done"), "error")
-    end
-end)
+local prompt = nil
 
-RegisterNetEvent('qb-tow:client:SpawnNPCVehicle', function()
-    if not VehicleSpawned then
-        QBCore.Functions.TriggerCallback('QBCore:Server:SpawnVehicle', function(netId)
-            local veh = NetToVeh(netId)
-            exports['LegacyFuel']:SetFuel(veh, 0.0)
-            VehicleSpawned = true
-        end, CurrentLocation.model, CurrentLocation, false)
-    end
-end)
-
-RegisterNetEvent('qb-tow:client:ShowMarker', function(active)
-    if PlayerJob.name == "tow" then
-        showMarker = active
-    end
-end)
-
--- Threads
 CreateThread(function()
     while true do
-        if showMarker then
-            DrawMarker(2, Config.Locations["vehicle"].coords.x, Config.Locations["vehicle"].coords.y, Config.Locations["vehicle"].coords.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.2, 0.15, 200, 0, 0, 222, false, false, false, true, false, false, false)
-            --DrawMarker(2, Config.Locations["vehicle"].coords.x, Config.Locations["vehicle"].coords.y, Config.Locations["vehicle"].coords.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.2, 0.15, 200, 200, 200, 222, false, false, false, true, false, false, false)
+        if prompt then
+            if IsControlJustPressed(0, 38) then CreateThread(prompt) end
+            Wait(0)
+        else
+            Wait(250)
+        end
+    end
+end)
+
+local function promptZone(center, size, textFn, action)
+    Zones.AddBox(center, size, size, { minZ = center.z - 3, maxZ = center.z + 4 }, function()
+        if not isTower() then return end
+        prompt = action
+        exports['vanta-core']:DrawText(textFn(), 'left')
+    end, function()
+        prompt = nil
+        exports['vanta-core']:HideText()
+    end)
+end
+
+-- Drop-off marker while carrying the assigned car
+CreateThread(function()
+    while true do
+        if towing and run then
+            local d = Config.Locations.dropoff.coords
+            DrawMarker(2, d.x, d.y, d.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.2, 0.15, 200, 0, 0, 222, false, false, 2, true, nil, nil, false)
             Wait(0)
         else
             Wait(1000)
         end
     end
+end)
+
+CreateThread(function()
+    local L = Config.Locations
+    Util.MapBlip(L.main.coords, 477, 15, L.main.label)
+    Util.MapBlip(L.vehicle.coords, 326, 15, L.vehicle.label)
+    if Config.UseTarget then while GetResourceState('vanta-target') ~= 'started' do Wait(100) end end -- target points need it running
+
+    if Config.UseTarget then
+        local m = L.main.coords
+        exports['vanta-target']:AddBoxZone('vanta_tow_payslip', vec(m), 3.0, 3.0, { name = 'vanta_tow_payslip', heading = m.w, minZ = m.z - 2, maxZ = m.z + 2 }, {
+            options = { { icon = 'fas fa-file-invoice-dollar', label = Lang:t('label.payslip'), action = payslip, canInteract = isTower } },
+            distance = 2.0,
+        })
+    else
+        promptZone(L.main.coords, 3.0, function() return Lang:t('label.payslip_button') end, payslip)
+    end
+    -- the truck spot also works from the driver's seat (to return it), so it's always an [E] prompt;
+    -- the text follows whether you're in a truck (you're warped into a new one right here)
+    local v = L.vehicle.coords
+    local inside = false
+    Zones.AddBox(v, 6.0, 6.0, { minZ = v.z - 3, maxZ = v.z + 4 }, function()
+        if not isTower() then return end
+        inside = true
+        prompt = truckSpot
+        CreateThread(function()
+            local shown
+            while inside do
+                local inTruck = isTowTruck(GetVehiclePedIsIn(PlayerPedId(), false))
+                if inTruck ~= shown then
+                    shown = inTruck
+                    exports['vanta-core']:DrawText(Lang:t(inTruck and 'label.return_button' or 'label.vehicle_button'), 'left')
+                end
+                Wait(500)
+            end
+        end)
+    end, function()
+        inside = false
+        prompt = nil
+        exports['vanta-core']:HideText()
+    end)
+end)
+
+AddEventHandler('onResourceStop', function(resource)
+    if resource ~= GetCurrentResourceName() then return end
+    clearRun()
+    if Config.UseTarget and GetResourceState('vanta-target') == 'started' then exports['vanta-target']:RemoveZone('vanta_tow_payslip') end
 end)
