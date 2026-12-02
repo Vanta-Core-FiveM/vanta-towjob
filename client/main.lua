@@ -60,7 +60,7 @@ local function startSpot(index)
                     local timeout = GetGameTimer() + 5000
                     while not NetworkDoesNetworkIdExist(netId) and GetGameTimer() < timeout do Wait(10) end
                     run.target = NetToVeh(netId)
-                    for _, fuel in ipairs({ 'LegacyFuel', 'cdn-fuel', 'ps-fuel', 'qb-fuel' }) do
+                    for _, fuel in ipairs({ 'vanta-fuel', 'LegacyFuel', 'cdn-fuel', 'ps-fuel', 'qb-fuel' }) do
                         if GetResourceState(fuel) == 'started' then pcall(function() exports[fuel]:SetFuel(run.target, 0.0) end) break end
                     end
                 end
